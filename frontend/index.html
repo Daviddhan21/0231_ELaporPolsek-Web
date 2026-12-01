@@ -1,0 +1,997 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>E-Lapor Polsek Prambanan - Resor Kota Klaten</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body { background-color: #F8FAFC; font-family: system-ui, -apple-system, sans-serif; }
+    .leaflet-container { z-index: 10; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+    const API_BASE = '';
+    const POLSEK_COORDS = [-7.7547, 110.4912];
+
+    const CATEGORIES = [
+      { id: 1, name: 'Kriminalitas / Begal' },
+      { id: 2, name: 'Laka Lantas Solo-Yogya' },
+      { id: 3, name: 'Gangguan Kamtibmas' },
+      { id: 4, name: 'Bencana / Fasilitas Publik' }
+    ];
+
+    const PRIORITY_COLORS = {
+      LOW: { badge: 'bg-emerald-100 text-emerald-800 border-emerald-300', pin: '#10b981' },
+      MEDIUM: { badge: 'bg-amber-100 text-amber-800 border-amber-300', pin: '#f59e0b' },
+      HIGH: { badge: 'bg-orange-100 text-orange-800 border-orange-300', pin: '#f97316' },
+      CRITICAL: { badge: 'bg-red-100 text-red-800 border-red-300', pin: '#ef4444' }
+    };
+
+    const STATUS_COLORS = {
+      PENDING: 'bg-amber-100 text-amber-800 border-amber-300',
+      IN_PROGRESS: 'bg-cyan-100 text-cyan-800 border-cyan-300',
+      SOLVED: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+      TRANSFERRED: 'bg-indigo-100 text-indigo-800 border-indigo-300',
+      REJECTED: 'bg-red-100 text-red-800 border-red-300'
+    };
+
+    function App() {
+      const [token, setToken] = useState(localStorage.getItem('elapor_token') || '');
+      const [user, setUser] = useState(JSON.parse(localStorage.getItem('elapor_user') || 'null'));
+      const [authMode, setAuthMode] = useState('WARGA_LOGIN');
+      const [activeTab, setActiveTab] = useState('MAP');
+      const [reports, setReports] = useState([]);
+      const [activeMarkers, setActiveMarkers] = useState([]);
+      const [selectedReport, setSelectedReport] = useState(null);
+      const [editReport, setEditReport] = useState(null);
+      const [respondReport, setRespondReport] = useState(null);
+      const [search, setSearch] = useState('');
+      const [filterStatus, setFilterStatus] = useState('');
+      const [filterCategory, setFilterCategory] = useState('');
+      const [isOffline, setIsOffline] = useState(!navigator.onLine);
+      const [offlineDrafts, setOfflineDrafts] = useState(JSON.parse(localStorage.getItem('elapor_drafts') || '[]'));
+      const [toast, setToast] = useState(null);
+
+      // Auth Form State
+      const [identifier, setIdentifier] = useState('');
+      const [password, setPassword] = useState('');
+      const [regData, setRegData] = useState({ nik: '', full_name: '', email: '', phone_number: '', password: '' });
+
+      // Report Form State
+      const [form, setForm] = useState({
+        category_id: 2,
+        title: '',
+        description: '',
+        priority_level: 'HIGH',
+        incident_location: 'Jl. Raya Solo - Yogyakarta Km. 16, Prambanan',
+        latitude: -7.7547,
+        longitude: 110.4912,
+        is_anonymous: false,
+        image: null
+      });
+
+      // Officer Response Form State
+      const [respForm, setRespForm] = useState({
+        updated_status: 'IN_PROGRESS',
+        action_taken: '',
+        response_notes: '',
+        proof_image: null
+      });
+
+      const showToast = (msg, type = 'info') => {
+        setToast({ msg, type });
+        setTimeout(() => setToast(null), 4000);
+      };
+
+      useEffect(() => {
+        const handleOnline = () => { setIsOffline(false); showToast('Koneksi kembali aktif!', 'success'); };
+        const handleOffline = () => { setIsOffline(true); showToast('Mode Offline: Laporan akan disimpan ke antrean draf.', 'warn'); };
+        window.addEventListener('online', handleOnline);
+        window.addEventListener('offline', handleOffline);
+        return () => {
+          window.removeEventListener('online', handleOnline);
+          window.removeEventListener('offline', handleOffline);
+        };
+      }, []);
+
+      const fetchData = async () => {
+        if (!token) return;
+        try {
+          const headers = { Authorization: `Bearer ${token}` };
+          const [mapRes, repRes] = await Promise.all([
+            fetch(`${API_BASE}/api/reports/active-map`, { headers }),
+            fetch(`${API_BASE}/api/reports?search=${encodeURIComponent(search)}&status=${filterStatus}&category_id=${filterCategory}`, { headers })
+          ]);
+          if (mapRes.status === 401 || mapRes.status === 403) return handleLogout();
+          setActiveMarkers(await mapRes.json());
+          setReports(await repRes.json());
+        } catch (err) {
+          console.error('Gagal terhubung ke server:', err);
+        }
+      };
+
+      useEffect(() => {
+        if (token) {
+          fetchData();
+          if (user?.role === 'OFFICER' && activeTab === 'MAP') setActiveTab('OFFICER_DASH');
+        }
+      }, [token, search, filterStatus, filterCategory]);
+
+      // ==================== GPS & REVERSE GEOCODE HELPER ====================
+      const handleLocationSelect = async (lat, lng) => {
+        const roundedLat = Number(lat.toFixed(6));
+        const roundedLng = Number(lng.toFixed(6));
+        setForm(prev => ({ ...prev, latitude: roundedLat, longitude: roundedLng }));
+
+        // Ambil nama jalan otomatis via OpenStreetMap Nominatim jika online
+        if (!isOffline) {
+          try {
+            const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${roundedLat}&lon=${roundedLng}`);
+            const data = await res.json();
+            if (data && data.display_name) {
+              const shortAddr = data.display_name.split(',').slice(0, 3).join(',');
+              setForm(prev => ({ ...prev, incident_location: shortAddr }));
+            }
+          } catch (_) {}
+        }
+      };
+
+      const useCurrentGPS = () => {
+        if (!navigator.geolocation) return showToast('Browser tidak mendukung GPS', 'error');
+        showToast('Mengambil titik koordinat GPS...', 'info');
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            handleLocationSelect(pos.coords.latitude, pos.coords.longitude);
+            showToast('Titik GPS berhasil diperbarui!', 'success');
+          },
+          () => showToast('Izin lokasi ditolak / GPS tidak aktif', 'error'),
+          { enableHighAccuracy: true }
+        );
+      };
+
+      // ==================== AUTH HANDLERS ====================
+      const handleLogin = async (e) => {
+        e.preventDefault();
+        try {
+          const res = await fetch(`${API_BASE}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              identifier,
+              password,
+              login_as: authMode === 'OFFICER_LOGIN' ? 'OFFICER' : 'PELAPOR'
+            })
+          });
+          const data = await res.json();
+          if (!res.ok) return showToast(data.message || 'Login gagal', 'error');
+
+          localStorage.setItem('elapor_token', data.accessToken);
+          localStorage.setItem('elapor_user', JSON.stringify(data.user));
+          setToken(data.accessToken);
+          setUser(data.user);
+          setActiveTab(data.user.role === 'OFFICER' ? 'OFFICER_DASH' : 'MAP');
+          showToast(`Selamat datang, ${data.user.full_name}`, 'success');
+        } catch (err) {
+          showToast('Server backend belum menyala (cek node server.js)', 'error');
+        }
+      };
+
+      const handleRegister = async (e) => {
+        e.preventDefault();
+        try {
+          const res = await fetch(`${API_BASE}/api/auth/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(regData)
+          });
+          const data = await res.json();
+          if (!res.ok) return showToast(data.message, 'error');
+          showToast('Registrasi berhasil! Silakan login.', 'success');
+          setAuthMode('WARGA_LOGIN');
+          setIdentifier(regData.email);
+        } catch (err) {
+          showToast('Gagal registrasi ke server', 'error');
+        }
+      };
+
+      const handleLogout = () => {
+        localStorage.removeItem('elapor_token');
+        localStorage.removeItem('elapor_user');
+        setToken('');
+        setUser(null);
+      };
+
+      const quickFillDemo = (role) => {
+        if (role === 'OFFICER') {
+          setAuthMode('OFFICER_LOGIN');
+          setIdentifier('78090412');
+          setPassword('123456');
+        } else {
+          setAuthMode('WARGA_LOGIN');
+          setIdentifier('warga@prambanan.id');
+          setPassword('123456');
+        }
+      };
+
+      // ==================== REPORT CRUD HANDLERS ====================
+      const submitReport = async (e, forceSubmit = false) => {
+        if (e) e.preventDefault();
+
+        if (isOffline) {
+          const newDrafts = [...offlineDrafts, { ...form, id: Date.now(), savedAt: new Date().toLocaleTimeString() }];
+          setOfflineDrafts(newDrafts);
+          localStorage.setItem('elapor_drafts', JSON.stringify(newDrafts));
+          showToast('Perangkat offline: Laporan disimpan ke Antrean Draf Lokal.', 'warn');
+          setActiveTab('HISTORY');
+          return;
+        }
+
+        const fd = new FormData();
+        Object.entries(form).forEach(([k, v]) => {
+          if (v !== null) fd.append(k, v);
+        });
+        if (forceSubmit) fd.append('force_submit', 'true');
+
+        try {
+          const res = await fetch(`${API_BASE}/api/reports`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+            body: fd
+          });
+          const data = await res.json();
+
+          if (res.status === 409) {
+            if (confirm(`${data.message}\nLaporan serupa: "${data.duplicate_report.title}"\n\nTetap kirim sebagai laporan terpisah?`)) {
+              return submitReport(null, true);
+            }
+            return;
+          }
+
+          if (!res.ok) return showToast(data.message || 'Gagal mengirim laporan', 'error');
+
+          showToast(
+            data.out_of_jurisdiction
+              ? 'Laporan terkirim dengan penanda OUT_OF_JURISDICTION (Luar Polsek Prambanan).'
+              : 'Laporan berhasil dikirim ke SPKT Polsek Prambanan!',
+            'success'
+          );
+          setForm({ ...form, title: '', description: '', image: null });
+          setActiveTab('MAP');
+          fetchData();
+        } catch (err) {
+          showToast('Gagal terhubung ke server backend', 'error');
+        }
+      };
+
+      const syncOfflineDrafts = async () => {
+        if (isOffline) return showToast('Masih offline, nyalakan koneksi internet dulu.', 'error');
+        for (const d of offlineDrafts) {
+          const fd = new FormData();
+          fd.append('category_id', d.category_id);
+          fd.append('title', d.title);
+          fd.append('description', d.description);
+          fd.append('priority_level', d.priority_level);
+          fd.append('incident_location', d.incident_location);
+          fd.append('latitude', d.latitude);
+          fd.append('longitude', d.longitude);
+          fd.append('is_anonymous', d.is_anonymous);
+          await fetch(`${API_BASE}/api/reports`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+            body: fd
+          });
+        }
+        setOfflineDrafts([]);
+        localStorage.removeItem('elapor_drafts');
+        showToast('Semua draf offline berhasil disinkronkan ke MySQL!', 'success');
+        fetchData();
+      };
+
+      const handleUpdateReport = async (e) => {
+        e.preventDefault();
+        const fd = new FormData();
+        fd.append('title', editReport.title);
+        fd.append('description', editReport.description);
+        fd.append('category_id', editReport.category_id);
+        fd.append('priority_level', editReport.priority_level);
+        if (editReport.newImage) fd.append('image', editReport.newImage);
+
+        const res = await fetch(`${API_BASE}/api/reports/${editReport.report_id}`, {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${token}` },
+          body: fd
+        });
+        const data = await res.json();
+        if (!res.ok) return showToast(data.message, 'error');
+        showToast('Laporan berhasil diperbarui', 'success');
+        setEditReport(null);
+        fetchData();
+      };
+
+      const handleDeleteReport = async (reportId) => {
+        if (!confirm('Hapus laporan ini secara permanen?')) return;
+        const res = await fetch(`${API_BASE}/api/reports/${reportId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await res.json();
+        if (!res.ok) return showToast(data.message, 'error');
+        showToast('Laporan dihapus', 'success');
+        setSelectedReport(null);
+        fetchData();
+      };
+
+      const handleOfficerRespond = async (e) => {
+        e.preventDefault();
+        if (respForm.updated_status === 'SOLVED' && !confirm('Konfirmasi tutup kasus ini menjadi SOLVED? Marker akan hilang dari peta utama.')) return;
+
+        const fd = new FormData();
+        fd.append('updated_status', respForm.updated_status);
+        fd.append('action_taken', respForm.action_taken);
+        fd.append('response_notes', respForm.response_notes);
+        if (respForm.proof_image) fd.append('proof_image', respForm.proof_image);
+
+        const res = await fetch(`${API_BASE}/api/reports/${respondReport.report_id}/respond`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: fd
+        });
+        const data = await res.json();
+        if (!res.ok) return showToast(data.message, 'error');
+
+        showToast('Tindakan & foto bukti TKP berhasil disimpan!', 'success');
+        setRespondReport(null);
+        setRespForm({ updated_status: 'IN_PROGRESS', action_taken: '', response_notes: '', proof_image: null });
+        fetchData();
+      };
+
+      // ==================== RENDER LOGIN / REGISTER ====================
+      if (!token) {
+        return (
+          <div className="min-h-screen flex items-center justify-center bg-slate-100 p-4">
+            <div className="max-w-md w-full bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden relative">
+              <button
+                onClick={() => setAuthMode(authMode === 'OFFICER_LOGIN' ? 'WARGA_LOGIN' : 'OFFICER_LOGIN')}
+                title="Akses Masuk Petugas Polsek"
+                className={`absolute top-4 right-4 p-2.5 rounded-xl border transition ${
+                  authMode === 'OFFICER_LOGIN'
+                    ? 'bg-amber-400 text-slate-900 border-amber-500 shadow'
+                    : 'bg-white/15 text-white border-white/30 hover:bg-white/25'
+                }`}
+              >
+                🛡️
+              </button>
+
+              <div className="bg-[#1B365D] text-white p-6 pr-16">
+                <span className="text-xs uppercase tracking-wider bg-blue-800 px-2.5 py-1 rounded-full font-semibold">
+                  Resor Kota Klaten
+                </span>
+                <h1 className="text-xl font-bold mt-2">E-Lapor Polsek Prambanan</h1>
+                <p className="text-xs text-slate-300 mt-1">
+                  {authMode === 'OFFICER_LOGIN'
+                    ? 'Portal Operasional Anggota SPKT & Unit Polsek'
+                    : 'Layanan Pengaduan & Pelaporan Kejadian Masyarakat'}
+                </p>
+              </div>
+
+              <div className="p-6">
+                {toast && (
+                  <div className="mb-4 p-3 rounded-lg text-xs font-medium bg-red-50 text-red-700 border border-red-200">
+                    {toast.msg}
+                  </div>
+                )}
+
+                {authMode === 'WARGA_REG' ? (
+                  <form onSubmit={handleRegister} className="space-y-3">
+                    <h2 className="font-bold text-slate-800">Registrasi Akun Warga</h2>
+                    <input required maxLength={16} minLength={16} placeholder="NIK (16 Digit)" className="w-full border rounded-lg p-2.5 text-sm"
+                      value={regData.nik} onChange={e => setRegData({ ...regData, nik: e.target.value })} />
+                    <input required placeholder="Nama Lengkap Sesuai KTP" className="w-full border rounded-lg p-2.5 text-sm"
+                      value={regData.full_name} onChange={e => setRegData({ ...regData, full_name: e.target.value })} />
+                    <input required type="email" placeholder="Email Aktif" className="w-full border rounded-lg p-2.5 text-sm"
+                      value={regData.email} onChange={e => setRegData({ ...regData, email: e.target.value })} />
+                    <input required name="phone" autoComplete="tel" placeholder="No. HP / WhatsApp" className="w-full border rounded-lg p-2.5 text-sm"
+  value={regData.phone_number} onChange={e => setRegData({ ...regData, phone_number: e.target.value })} />
+<input required type="password" name="new_password" autoComplete="new-password" placeholder="Kata Sandi" className="w-full border rounded-lg p-2.5 text-sm"
+  value={regData.password} onChange={e => setRegData({ ...regData, password: e.target.value })} />
+                    <button className="w-full bg-[#1B365D] text-white py-2.5 rounded-lg font-semibold text-sm hover:bg-blue-900">
+                      Daftar Sekarang
+                    </button>
+                    <p className="text-xs text-center text-slate-500">
+                      Sudah punya akun? <button type="button" onClick={() => setAuthMode('WARGA_LOGIN')} className="text-blue-700 font-semibold">Login Warga</button>
+                    </p>
+    
+                  </form>
+                ) : (
+                  <form onSubmit={handleLogin} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        {authMode === 'OFFICER_LOGIN' ? 'NRP / Email Anggota Polsek' : 'Email Warga'}
+                      </label>
+                      <input
+                        required
+                        placeholder={authMode === 'OFFICER_LOGIN' ? 'Contoh: 78090412' : 'warga@prambanan.id'}
+                        className="w-full border border-slate-300 rounded-lg p-2.5 text-sm"
+                        value={identifier}
+                        onChange={e => setIdentifier(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Kata Sandi</label>
+                      <input
+                        required
+                        type="password"
+                        placeholder="••••••"
+                        className="w-full border border-slate-300 rounded-lg p-2.5 text-sm"
+                        value={password}
+                        onChange={e => setPassword(e.target.value)}
+                      />
+                    </div>
+                    <button className="w-full bg-[#1B365D] text-white py-2.5 rounded-lg font-semibold text-sm hover:bg-blue-900">
+                      {authMode === 'OFFICER_LOGIN' ? 'Masuk Dashboard Officer' : 'Masuk Sebagai Warga'}
+                    </button>
+
+                    <div className="pt-3 border-t border-slate-100">
+                      <p className="text-[11px] text-slate-400 text-center mb-2">Quick Demo Data Switcher (SRS REQ-AUTH-05)</p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button type="button" onClick={() => quickFillDemo('WARGA')} className="text-xs py-1.5 px-2 bg-slate-100 hover:bg-slate-200 rounded-lg font-medium text-slate-700">
+                          Auto-Fill Demo Warga
+                        </button>
+                        <button type="button" onClick={() => quickFillDemo('OFFICER')} className="text-xs py-1.5 px-2 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg font-medium text-amber-800">
+                          Auto-Fill Demo Petugas
+                        </button>
+                      </div>
+                    </div>
+
+                    {authMode === 'WARGA_LOGIN' && (
+                      <p className="text-xs text-center text-slate-500">
+                        Belum memiliki akun? <button type="button" onClick={() => setAuthMode('WARGA_REG')} className="text-blue-700 font-semibold">Registrasi NIK</button>
+                      </p>
+                    )}
+                  </form>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      // ==================== RENDER MAIN APP ====================
+      const isOutOfJurisdictionPreview = form.longitude < 110.4830 ||
+        Math.hypot(form.latitude - POLSEK_COORDS[0], form.longitude - POLSEK_COORDS[1]) * 111000 > 7000;
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          <header className="bg-[#1B365D] text-white px-4 py-3 shadow-md sticky top-0 z-30">
+            <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h1 className="font-bold text-base sm:text-lg leading-tight">
+                  E-Lapor Polsek Prambanan - Resor Kota Klaten
+                </h1>
+                <p className="text-xs text-slate-300">
+                  {user.full_name} • <span className="font-semibold text-amber-300">{user.role}</span>
+                  {user.unit_name ? ` (${user.unit_name})` : ''}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setIsOffline(!isOffline)}
+                  className={`text-xs px-2.5 py-1.5 rounded-lg font-medium border ${
+                    isOffline ? 'bg-red-600 border-red-400 text-white' : 'bg-emerald-700/60 border-emerald-400/40 text-emerald-100'
+                  }`}
+                >
+                  {isOffline ? '● Offline Mode' : '● Online (XAMPP)'}
+                </button>
+                <button onClick={handleLogout} className="text-xs bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-lg">
+                  Keluar
+                </button>
+              </div>
+            </div>
+          </header>
+
+          {toast && (
+            <div className="max-w-6xl mx-auto w-full px-4 mt-3">
+              <div className={`p-3 rounded-xl text-sm font-medium border ${
+                toast.type === 'error' ? 'bg-red-50 text-red-800 border-red-300' :
+                toast.type === 'warn' ? 'bg-amber-50 text-amber-800 border-amber-300' :
+                'bg-emerald-50 text-emerald-800 border-emerald-300'
+              }`}>
+                {toast.msg}
+              </div>
+            </div>
+          )}
+
+          {offlineDrafts.length > 0 && (
+            <div className="max-w-6xl mx-auto w-full px-4 mt-3">
+              <div className="bg-amber-100 border border-amber-400 text-amber-900 p-3 rounded-xl flex items-center justify-between">
+                <span className="text-xs font-semibold">
+                  📦 Terdapat {offlineDrafts.length} Antrean Draf Offline tersimpan di perangkat.
+                </span>
+                <button onClick={syncOfflineDrafts} className="text-xs bg-amber-600 text-white px-3 py-1.5 rounded-lg font-semibold">
+                  Kirim Ulang Sekarang
+                </button>
+              </div>
+            </div>
+          )}
+
+          <nav className="bg-white border-b border-slate-200 px-4">
+            <div className="max-w-6xl mx-auto flex gap-1 overflow-x-auto py-2">
+              {user.role === 'OFFICER' && (
+                <button onClick={() => setActiveTab('OFFICER_DASH')}
+                  className={`px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap ${activeTab === 'OFFICER_DASH' ? 'bg-[#1B365D] text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+                  🛡️ Antrean Prioritas Officer
+                </button>
+              )}
+              <button onClick={() => setActiveTab('MAP')}
+                className={`px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap ${activeTab === 'MAP' ? 'bg-[#1B365D] text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+                🗺️ Peta Insiden Aktif
+              </button>
+              {user.role === 'PELAPOR' && (
+                <button onClick={() => setActiveTab('CREATE')}
+                  className={`px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap ${activeTab === 'CREATE' ? 'bg-[#1B365D] text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+                  ➕ Buat Laporan Baru
+                </button>
+              )}
+              <button onClick={() => setActiveTab('HISTORY')}
+                className={`px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap ${activeTab === 'HISTORY' ? 'bg-[#1B365D] text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+                📋 Riwayat & Audit Trail ({reports.length})
+              </button>
+              <button onClick={() => setActiveTab('SOS')}
+                className={`px-4 py-2 rounded-lg text-sm font-semibold whitespace-nowrap ml-auto ${activeTab === 'SOS' ? 'bg-red-600 text-white' : 'bg-red-50 text-red-700 hover:bg-red-100'}`}>
+                🚨 Emergency SOS
+              </button>
+            </div>
+          </nav>
+
+          <main className="max-w-6xl mx-auto w-full p-4 flex-1">
+            {activeTab === 'MAP' && (
+              <ActiveMapView markers={activeMarkers} onSelectReport={setSelectedReport} />
+            )}
+
+            {activeTab === 'CREATE' && (
+              <div className="max-w-2xl mx-auto bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                <h2 className="text-lg font-bold text-slate-800 mb-4">Formulir Laporan Kejadian Baru</h2>
+
+                {isOutOfJurisdictionPreview && (
+                  <div className="mb-4 p-3 rounded-xl bg-indigo-50 border border-indigo-300 text-indigo-900 text-xs">
+                    ⚠️ <strong>Peringatan Yurisdiksi (REQ-REP-07):</strong> Titik koordinat berada di barat Sungai Opak (Sleman/DIY) atau &gt; 7 km dari Polsek Prambanan. Laporan akan ditandai <code>OUT_OF_JURISDICTION</code>.
+                  </div>
+                )}
+
+                <form onSubmit={submitReport} className="space-y-4">
+                  <div className="grid sm:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Kategori Aduan</label>
+                      <select className="w-full border rounded-lg p-2.5 text-sm"
+                        value={form.category_id} onChange={e => setForm({ ...form, category_id: Number(e.target.value) })}>
+                        {CATEGORIES.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Tingkat Urgensi (Stage Level)</label>
+                      <select className="w-full border rounded-lg p-2.5 text-sm font-semibold"
+                        value={form.priority_level} onChange={e => setForm({ ...form, priority_level: e.target.value })}>
+                        <option value="LOW">LOW (Rendah)</option>
+                        <option value="MEDIUM">MEDIUM (Sedang)</option>
+                        <option value="HIGH">HIGH (Tinggi)</option>
+                        <option value="CRITICAL">CRITICAL (Darurat)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Judul Kejadian</label>
+                    <input required placeholder="Contoh: Kecelakaan Motor di Simpang Candi Prambanan" className="w-full border rounded-lg p-2.5 text-sm"
+                      value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Kronologi / Deskripsi Kejadian</label>
+                    <textarea required rows={3} placeholder="Jelaskan kronologi, ciri pelaku/kendaraan, dan kondisi korban..." className="w-full border rounded-lg p-2.5 text-sm"
+                      value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} />
+                  </div>
+
+                  {/* PICKER PETA INTERAKTIF + GPS (REQ-REP-03) */}
+                  <div className="space-y-2 bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="block text-xs font-bold text-slate-700">
+                        📍 Pilih Titik Kejadian pada Peta (Klik Peta / Geser Pin)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={useCurrentGPS}
+                        className="text-xs bg-blue-600 hover:bg-blue-700 text-white px-2.5 py-1 rounded-lg font-semibold"
+                      >
+                        🎯 Gunakan GPS Saya
+                      </button>
+                    </div>
+
+                    <LocationPickerMap
+                      lat={form.latitude}
+                      lng={form.longitude}
+                      onPick={handleLocationSelect}
+                    />
+
+                    <input
+                      required
+                      placeholder="Nama jalan / patokan lokasi TKP"
+                      className="w-full border bg-white rounded-lg p-2.5 text-sm"
+                      value={form.incident_location}
+                      onChange={e => setForm({ ...form, incident_location: e.target.value })}
+                    />
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="text-[10px] text-slate-500">Latitude</span>
+                        <input type="number" step="any" className="w-full border bg-white rounded-lg p-2 text-xs"
+                          value={form.latitude} onChange={e => setForm({ ...form, latitude: parseFloat(e.target.value) || 0 })} />
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-slate-500">Longitude</span>
+                        <input type="number" step="any" className="w-full border bg-white rounded-lg p-2 text-xs"
+                          value={form.longitude} onChange={e => setForm({ ...form, longitude: parseFloat(e.target.value) || 0 })} />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Foto Bukti Kejadian (Kamera / Galeri)</label>
+                    <input type="file" accept="image/*" className="w-full text-xs border rounded-lg p-2"
+                      onChange={e => setForm({ ...form, image: e.target.files[0] })} />
+                  </div>
+
+                  <label className="flex items-center gap-2 text-sm text-slate-700 bg-slate-50 p-3 rounded-lg border">
+                    <input type="checkbox" checked={form.is_anonymous}
+                      onChange={e => setForm({ ...form, is_anonymous: e.target.checked })} />
+                    <span><strong>Privacy Toggle:</strong> Samarkan nama saya dari publik (tampil sebagai Pelapor #XXXX)</span>
+                  </label>
+
+                  <div className="p-3 bg-slate-100 border-l-4 border-[#1B365D] text-[11px] text-slate-600 rounded">
+                    ⚖️ <strong>Disclaimer Hukum:</strong> Identitas NIK pelapor tercatat secara sah. Pengaduan palsu kepada Kepolisian diancam pidana berdasarkan <strong>Pasal 220 & Pasal 317 KUHP</strong> serta <strong>UU ITE No. 1 Tahun 2024</strong>.
+                  </div>
+
+                  <button className="w-full bg-[#1B365D] text-white py-3 rounded-xl font-bold text-sm hover:bg-blue-900">
+                    Kirim Laporan Kejadian
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {(activeTab === 'HISTORY' || activeTab === 'OFFICER_DASH') && (
+              <div className="space-y-4">
+                <div className="bg-white p-4 rounded-xl border border-slate-200 grid sm:grid-cols-3 gap-3">
+                  <input placeholder="Cari judul atau lokasi kejadian..." className="border rounded-lg p-2 text-sm"
+                    value={search} onChange={e => setSearch(e.target.value)} />
+                  <select className="border rounded-lg p-2 text-sm" value={filterCategory} onChange={e => setFilterCategory(e.target.value)}>
+                    <option value="">Semua Kategori</option>
+                    {CATEGORIES.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                  <select className="border rounded-lg p-2 text-sm" value={filterStatus} onChange={e => setFilterStatus(e.target.value)}>
+                    <option value="">Semua Status</option>
+                    <option value="PENDING">PENDING</option>
+                    <option value="IN_PROGRESS">IN_PROGRESS</option>
+                    <option value="SOLVED">SOLVED</option>
+                    <option value="TRANSFERRED">TRANSFERRED</option>
+                    <option value="REJECTED">REJECTED</option>
+                  </select>
+                </div>
+
+                {reports.length === 0 ? (
+                  <div className="bg-white p-8 rounded-xl text-center text-slate-500 text-sm border">
+                    Belum ada data laporan di database MySQL XAMPP.
+                  </div>
+                ) : (
+                  <div className="grid md:grid-cols-2 gap-4">
+                    {reports.map(rep => (
+                      <div key={rep.report_id} className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm flex flex-col justify-between">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                            <span className={`text-[11px] font-bold px-2 py-0.5 rounded border ${PRIORITY_COLORS[rep.priority_level]?.badge}`}>
+                              {rep.priority_level}
+                            </span>
+                            <span className={`text-[11px] font-bold px-2 py-0.5 rounded border ${STATUS_COLORS[rep.status]}`}>
+                              {rep.status}
+                            </span>
+                            {rep.out_of_jurisdiction === 1 && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-100 text-purple-800">
+                                LUAR YURISDIKSI
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="font-bold text-slate-800">{rep.title}</h3>
+                          <p className="text-xs text-slate-500 mt-0.5">📍 {rep.incident_location}</p>
+                          <p className="text-xs text-slate-600 mt-2 line-clamp-2">{rep.description}</p>
+                          <p className="text-[11px] text-slate-400 mt-2">
+                            Pelapor: <strong>{rep.reporter_display}</strong> • {rep.category_name}
+                          </p>
+                        </div>
+
+                        <div className="mt-4 pt-3 border-t flex flex-wrap gap-2">
+                          <button onClick={() => setSelectedReport(rep)} className="text-xs bg-slate-100 hover:bg-slate-200 px-3 py-1.5 rounded-lg font-semibold text-slate-700">
+                            Detail & Timeline ({rep.responses?.length || 0})
+                          </button>
+
+                          {user.role === 'PELAPOR' && rep.user_id === user.user_id && rep.status === 'PENDING' && (
+                            <>
+                              <button onClick={() => setEditReport(rep)} className="text-xs bg-amber-100 text-amber-800 px-3 py-1.5 rounded-lg font-semibold">
+                                Edit
+                              </button>
+                              <button onClick={() => handleDeleteReport(rep.report_id)} className="text-xs bg-red-100 text-red-700 px-3 py-1.5 rounded-lg font-semibold">
+                                Hapus
+                              </button>
+                            </>
+                          )}
+
+                          {user.role === 'OFFICER' && (
+                            <button onClick={() => setRespondReport(rep)} className="text-xs bg-[#1B365D] text-white px-3 py-1.5 rounded-lg font-semibold ml-auto">
+                              Tanggapi Kasus
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'SOS' && (
+              <div className="max-w-md mx-auto bg-white p-6 rounded-2xl border border-red-200 shadow-sm text-center space-y-4">
+                <div className="text-4xl">🚨</div>
+                <h2 className="text-xl font-bold text-slate-800">Emergency SOS Quick-Dial</h2>
+                <p className="text-xs text-slate-500">Hubungi langsung petugas piket SPKT Polsek Prambanan atau Call Center Kepolisian 110.</p>
+                <a href="tel:0274496110" className="block w-full bg-red-600 hover:bg-red-700 text-white py-3 rounded-xl font-bold text-sm">
+                  📞 Telepon SPKT Polsek Prambanan (0274-496110)
+                </a>
+                <a href="tel:110" className="block w-full bg-[#1B365D] hover:bg-blue-900 text-white py-3 rounded-xl font-bold text-sm">
+                  📞 Call Center Kepolisian Nasional (110)
+                </a>
+              </div>
+            )}
+          </main>
+
+          {/* MODAL DETAIL & TIMELINE AUDIT TRAIL */}
+          {selectedReport && (
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+              <div className="bg-white max-w-xl w-full rounded-2xl p-6 max-h-[90vh] overflow-y-auto space-y-4">
+                <div className="flex justify-between items-start">
+                  <div>
+                    <span className={`text-xs font-bold px-2 py-0.5 rounded border ${STATUS_COLORS[selectedReport.status]}`}>
+                      {selectedReport.status}
+                    </span>
+                    <h2 className="text-lg font-bold text-slate-800 mt-1">{selectedReport.title}</h2>
+                  </div>
+                  <button onClick={() => setSelectedReport(null)} className="text-slate-400 hover:text-slate-700 font-bold">✕</button>
+                </div>
+
+                <p className="text-sm text-slate-600">{selectedReport.description}</p>
+                <p className="text-xs text-slate-500">📍 {selectedReport.incident_location} ({selectedReport.latitude}, {selectedReport.longitude})</p>
+
+                {selectedReport.image_url && (
+                  <div>
+                    <p className="text-xs font-bold text-slate-700 mb-1">Foto Bukti Awal Warga:</p>
+                    <img src={`${API_BASE}${selectedReport.image_url}`} className="w-full max-h-56 object-cover rounded-xl border" />
+                  </div>
+                )}
+
+                <div className="border-t pt-3">
+                  <h3 className="text-sm font-bold text-slate-800 mb-2">Timeline Audit Trail Penanganan</h3>
+                  {(!selectedReport.responses || selectedReport.responses.length === 0) ? (
+                    <p className="text-xs text-slate-400">Menunggu verifikasi dan tindak lanjut petugas Polsek Prambanan.</p>
+                  ) : (
+                    <div className="space-y-3">
+                      {selectedReport.responses.map(r => (
+                        <div key={r.response_id} className="bg-slate-50 p-3 rounded-xl border text-xs space-y-1">
+                          <div className="flex justify-between font-bold text-slate-800">
+                            <span>{r.officer_name} (NRP: {r.badge_number})</span>
+                            <span className="text-blue-700">{r.updated_status}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-500">{r.unit_name}</p>
+                          <p className="font-semibold text-slate-700">Tindakan: {r.action_taken}</p>
+                          <p className="text-slate-600">{r.response_notes}</p>
+                          {r.proof_image_url && (
+                            <img src={`${API_BASE}${r.proof_image_url}`} className="w-full max-h-48 object-cover rounded-lg mt-2 border" />
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MODAL EDIT WARGA */}
+          {editReport && (
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+              <form onSubmit={handleUpdateReport} className="bg-white max-w-md w-full rounded-2xl p-6 space-y-3">
+                <h3 className="font-bold text-slate-800">Edit Laporan (Status PENDING)</h3>
+                <input required className="w-full border rounded-lg p-2 text-sm" value={editReport.title}
+                  onChange={e => setEditReport({ ...editReport, title: e.target.value })} />
+                <textarea required rows={3} className="w-full border rounded-lg p-2 text-sm" value={editReport.description}
+                  onChange={e => setEditReport({ ...editReport, description: e.target.value })} />
+                <select className="w-full border rounded-lg p-2 text-sm" value={editReport.priority_level}
+                  onChange={e => setEditReport({ ...editReport, priority_level: e.target.value })}>
+                  <option value="LOW">LOW</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="CRITICAL">CRITICAL</option>
+                </select>
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" onClick={() => setEditReport(null)} className="px-4 py-2 text-xs rounded-lg border">Batal</button>
+                  <button className="px-4 py-2 text-xs rounded-lg bg-[#1B365D] text-white font-semibold">Simpan Perubahan</button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* MODAL TANGGAPAN PETUGAS */}
+          {respondReport && (
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+              <form onSubmit={handleOfficerRespond} className="bg-white max-w-md w-full rounded-2xl p-6 space-y-3">
+                <h3 className="font-bold text-slate-800">Tindak Lanjut Petugas Polsek</h3>
+                <p className="text-xs text-slate-500">Kasus: {respondReport.title}</p>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Status Penanganan Baru</label>
+                  <select className="w-full border rounded-lg p-2 text-sm" value={respForm.updated_status}
+                    onChange={e => setRespForm({ ...respForm, updated_status: e.target.value })}>
+                    <option value="IN_PROGRESS">IN_PROGRESS (Sedang Ditangani)</option>
+                    <option value="SOLVED">SOLVED (Selesai - Sembunyikan dari Peta)</option>
+                    <option value="TRANSFERRED">TRANSFERRED (Pelimpahan Yurisdiksi)</option>
+                    <option value="REJECTED">REJECTED (Ditolak / Laporan Fiktif)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Tindakan Kepolisian</label>
+                  <input required placeholder="Contoh: Patroli tiba di TKP & evakuasi korban" className="w-full border rounded-lg p-2 text-sm"
+                    value={respForm.action_taken} onChange={e => setRespForm({ ...respForm, action_taken: e.target.value })} />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Catatan Lengkap</label>
+                  <textarea required rows={2} placeholder="Catatan hasil pemeriksaan lapangan..." className="w-full border rounded-lg p-2 text-sm"
+                    value={respForm.response_notes} onChange={e => setRespForm({ ...respForm, response_notes: e.target.value })} />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Upload Foto Bukti TKP Petugas</label>
+                  <input type="file" accept="image/*" className="w-full text-xs border rounded-lg p-2"
+                    onChange={e => setRespForm({ ...respForm, proof_image: e.target.files[0] })} />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" onClick={() => setRespondReport(null)} className="px-4 py-2 text-xs rounded-lg border">Batal</button>
+                  <button className="px-4 py-2 text-xs rounded-lg bg-[#1B365D] text-white font-semibold">Simpan Tanggapan</button>
+                </div>
+              </form>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // Komponen Mini-Map Picker di Form Pelaporan (REQ-REP-03)
+    function LocationPickerMap({ lat, lng, onPick }) {
+      const pickerRef = useRef(null);
+      const mapObj = useRef(null);
+      const markerObj = useRef(null);
+
+      useEffect(() => {
+        if (!mapObj.current) {
+          mapObj.current = L.map(pickerRef.current).setView([lat, lng], 15);
+          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap'
+          }).addTo(mapObj.current);
+
+          // Garis batas Sungai Opak (Batas Jateng - DIY)
+          L.polyline([[-7.7300, 110.4830], [-7.7850, 110.4830]], {
+            color: '#6366f1',
+            weight: 2,
+            dashArray: '6, 6'
+          }).addTo(mapObj.current).bindTooltip('Batas Sungai Opak (Klaten / Sleman)');
+
+          // Marker draggable untuk titik TKP
+          markerObj.current = L.marker([lat, lng], { draggable: true }).addTo(mapObj.current);
+          markerObj.current.bindPopup('Geser pin atau klik peta untuk titik TKP').openPopup();
+
+          markerObj.current.on('dragend', () => {
+            const pos = markerObj.current.getLatLng();
+            onPick(pos.lat, pos.lng);
+          });
+
+          mapObj.current.on('click', (e) => {
+            markerObj.current.setLatLng(e.latlng);
+            onPick(e.latlng.lat, e.latlng.lng);
+          });
+        } else {
+          markerObj.current.setLatLng([lat, lng]);
+          mapObj.current.panTo([lat, lng]);
+        }
+      }, [lat, lng]);
+
+      return (
+        <div ref={pickerRef} className="w-full h-56 rounded-lg border border-slate-300 shadow-inner"></div>
+      );
+    }
+
+    // Komponen Peta Utama Insiden Aktif
+    function ActiveMapView({ markers, onSelectReport }) {
+      const mapRef = useRef(null);
+      const mapInstance = useRef(null);
+
+      useEffect(() => {
+        if (!mapInstance.current) {
+          mapInstance.current = L.map(mapRef.current).setView(POLSEK_COORDS, 14);
+          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap'
+          }).addTo(mapInstance.current);
+
+          L.marker(POLSEK_COORDS).addTo(mapInstance.current)
+            .bindPopup('<strong>Polsek Prambanan</strong><br/>Resor Kota Klaten (-7.7547, 110.4912)');
+
+          L.circle([-7.7525, 110.4925], {
+            color: '#ef4444',
+            fillColor: '#ef4444',
+            fillOpacity: 0.15,
+            radius: 450
+          }).addTo(mapInstance.current).bindPopup('⚠️ Geofencing Alert: Zona Rawan Laka Lantas Simpang Prambanan');
+        }
+
+        mapInstance.current.eachLayer(layer => {
+          if (layer instanceof L.CircleMarker) mapInstance.current.removeLayer(layer);
+        });
+
+        markers.forEach(m => {
+          const color = PRIORITY_COLORS[m.priority_level]?.pin || '#3b82f6';
+          const pin = L.circleMarker([m.latitude, m.longitude], {
+            radius: 10,
+            fillColor: color,
+            color: '#ffffff',
+            weight: 2,
+            fillOpacity: 0.9
+          }).addTo(mapInstance.current);
+
+          pin.bindPopup(`
+            <strong>${m.title}</strong><br/>
+            Urgensi: ${m.priority_level} | Status: ${m.status}<br/>
+            Lokasi: ${m.incident_location}
+          `);
+          pin.on('click', () => onSelectReport(m));
+        });
+      }, [markers]);
+
+      return (
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-bold text-slate-800">Peta Insiden Aktif Wilayah Polsek Prambanan</h2>
+              <p className="text-xs text-slate-500">Kasus berstatus SOLVED, TRANSFERRED, & REJECTED otomatis disembunyikan dari peta.</p>
+            </div>
+            <div className="flex gap-2 text-[11px] font-semibold">
+              <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">LOW</span>
+              <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800">MEDIUM</span>
+              <span className="px-2 py-0.5 rounded bg-orange-100 text-orange-800">HIGH</span>
+              <span className="px-2 py-0.5 rounded bg-red-100 text-red-800">CRITICAL</span>
+            </div>
+          </div>
+          <div ref={mapRef} className="w-full h-[460px] rounded-xl border border-slate-200"></div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
